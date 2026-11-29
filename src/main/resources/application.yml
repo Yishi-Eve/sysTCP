@@ -1,0 +1,21 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: tcp-probe-service
+
+probe:
+  timeout:
+    min-timeout-ms: 100
+    max-timeout-ms: 30000
+  batch:
+    max-batch-size: 50
+  executor:
+    core-pool-size: 10
+    max-pool-size: 20
+    queue-capacity: 100
+    keep-alive-seconds: 60
+  rate-limit:
+    capacity: 10
+    refill-rate: 5.0
