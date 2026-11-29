@@ -1,7 +1,11 @@
 package com.syscloud.probe.exception;
 
+import com.syscloud.probe.exception.InvalidParamException;
+import com.syscloud.probe.exception.RateLimitExceededException;
+import com.syscloud.probe.exception.TaskNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -40,6 +44,28 @@ public class GlobalExceptionHandler {
                 "status", HttpStatus.NOT_FOUND.value(),
                 "errors", List.of(ex.getMessage())
         ));
+    }
+
+    /** 业务参数越界：400。 */
+    @ExceptionHandler(InvalidParamException.class)
+    public ResponseEntity<Map<String, Object>> handleInvalidParam(InvalidParamException ex) {
+        log.warn("业务参数越界: {}", ex.getMessage());
+        return ResponseEntity.badRequest().body(Map.of(
+                "status", HttpStatus.BAD_REQUEST.value(),
+                "errors", List.of(ex.getMessage())
+        ));
+    }
+
+    /** 令牌不足被限流：429，附带 Retry-After。 */
+    @ExceptionHandler(RateLimitExceededException.class)
+    public ResponseEntity<Map<String, Object>> handleRateLimit(RateLimitExceededException ex) {
+        log.warn("请求被限流: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, "1")
+                .body(Map.of(
+                        "status", HttpStatus.TOO_MANY_REQUESTS.value(),
+                        "errors", List.of(ex.getMessage())
+                ));
     }
 
     /** 未预期的服务端错误：500。 */
