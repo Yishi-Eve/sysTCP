@@ -5,13 +5,7 @@ target/
 .kotlin
 
 ### IntelliJ IDEA ###
-.idea/modules.xml
-.idea/jarRepositories.xml
-.idea/compiler.xml
-.idea/libraries/
-*.iws
-*.iml
-*.ipr
+.idea/
 
 ### Eclipse ###
 .apt_generated
@@ -41,3 +35,4 @@ build/
 ### 本地工作文档（不属于交付物） ###
 悦游-试题.pdf
 简易TCP连接探测服务_项目开发计划书.docx
+~$*
