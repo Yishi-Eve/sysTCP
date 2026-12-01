@@ -1,10 +1,10 @@
 package com.syscloud.probe.service;
 
 import com.syscloud.probe.config.ProbeProperties;
-import com.syscloud.probe.domain.BatchStatus;
+import com.syscloud.probe.domain.ProbeItemStatus;
 import com.syscloud.probe.domain.ProbeResult;
 import com.syscloud.probe.domain.ProbeTarget;
-import com.syscloud.probe.domain.SubTaskStatus;
+import com.syscloud.probe.domain.ProbeTaskStatus;
 import com.syscloud.probe.dto.BatchProbeRequest;
 import com.syscloud.probe.dto.ProbeTargetRequest;
 import com.syscloud.probe.dto.SingleProbeRequest;
@@ -34,7 +34,7 @@ class ProbeTaskServiceImplTest {
 
     /** 可配置返回状态与延迟的探测替身。 */
     private static class FakeProbeClient implements TcpProbeClient {
-        private SubTaskStatus status = SubTaskStatus.SUCCESS;
+        private ProbeItemStatus status = ProbeItemStatus.SUCCESS;
         private long delayMs = 0;
 
         @Override
@@ -47,7 +47,7 @@ class ProbeTaskServiceImplTest {
                 }
             }
             return new ProbeResult(status, 1L,
-                    status == SubTaskStatus.SUCCESS ? null : status.name(), Instant.now());
+                    status == ProbeItemStatus.SUCCESS ? null : status.name(), Instant.now());
         }
     }
 
@@ -80,20 +80,20 @@ class ProbeTaskServiceImplTest {
         SubmitResponse response = service.submitSingle(SingleProbeRequest.of("127.0.0.1", 12345, 3000));
         var status = pollUntilCompleted(service, response.taskId());
 
-        assertThat(status.status()).isEqualTo(BatchStatus.COMPLETED);
+        assertThat(status.status()).isEqualTo(ProbeTaskStatus.COMPLETED);
         assertThat(status.totalCount()).isEqualTo(1);
         assertThat(status.completedCount()).isEqualTo(1);
         assertThat(status.successCount()).isEqualTo(1);
         assertThat(status.failedCount()).isZero();
-        assertThat(status.results().get(0).status()).isEqualTo(SubTaskStatus.SUCCESS);
+        assertThat(status.results().get(0).status()).isEqualTo(ProbeItemStatus.SUCCESS);
         assertThat(status.finishedAt()).isNotNull();
     }
 
     @Test
-    void rejectedSubTasksShouldBeMarkedAndBatchCompletes() throws InterruptedException {
+    void rejectedItemsShouldBeMarkedAndTaskStillCompletes() throws InterruptedException {
         FakeProbeClient fake = new FakeProbeClient();
         fake.delayMs = 200; // 拉长探测耗时，制造队列积压
-        // 1 个工作线程、队列容量 1：5 个目标中必有子任务被拒绝
+        // 1 个工作线程、队列容量 1：5 个目标中必有探测项被拒绝
         ProbeTaskServiceImpl service = newService(fake,
                 new TokenBucketRateLimiter(100, 1000), 1, 1);
 
@@ -111,15 +111,15 @@ class ProbeTaskServiceImplTest {
         assertThat(status.completedCount()).isEqualTo(5);
         assertThat(status.failedCount()).isGreaterThanOrEqualTo(1);
         assertThat(status.results())
-                .anySatisfy(r -> assertThat(r.status()).isEqualTo(SubTaskStatus.REJECTED));
+                .anySatisfy(r -> assertThat(r.status()).isEqualTo(ProbeItemStatus.REJECTED));
         assertThat(status.results())
-                .anySatisfy(r -> assertThat(r.status()).isEqualTo(SubTaskStatus.SUCCESS));
+                .anySatisfy(r -> assertThat(r.status()).isEqualTo(ProbeItemStatus.SUCCESS));
     }
 
     @Test
     void timeoutResultShouldCountAsFailed() throws InterruptedException {
         FakeProbeClient fake = new FakeProbeClient();
-        fake.status = SubTaskStatus.TIMEOUT;
+        fake.status = ProbeItemStatus.TIMEOUT;
         ProbeTaskServiceImpl service = newService(fake,
                 new TokenBucketRateLimiter(100, 1000), 1, 10);
 
@@ -128,7 +128,7 @@ class ProbeTaskServiceImplTest {
 
         assertThat(status.successCount()).isZero();
         assertThat(status.failedCount()).isEqualTo(1);
-        assertThat(status.results().get(0).status()).isEqualTo(SubTaskStatus.TIMEOUT);
+        assertThat(status.results().get(0).status()).isEqualTo(ProbeItemStatus.TIMEOUT);
     }
 
     @Test
@@ -164,15 +164,47 @@ class ProbeTaskServiceImplTest {
         assertThat(service.submitBatch(new BatchProbeRequest(targets)).totalCount()).isEqualTo(3);
     }
 
+    @Test
+    void orchestrationFailureShouldMarkTaskFailed() {
+        FakeProbeClient fake = new FakeProbeClient();
+        ProbeProperties properties = new ProbeProperties();
+        TaskRepository repository = new TaskRepository();
+        // 提交环节抛出非拒绝类意外异常，模拟任务级异常
+        executor = new ThreadPoolExecutor(1, 1, 10, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(1), new ThreadPoolExecutor.AbortPolicy()) {
+            @Override
+            public void execute(Runnable command) {
+                throw new IllegalStateException("executor broken");
+            }
+        };
+        // 固定 taskId 便于断言存储中的任务状态
+        IdGenerator fixedId = new IdGenerator() {
+            @Override
+            public String nextTaskId() {
+                return "task-failed-1";
+            }
+        };
+        ProbeTaskServiceImpl service = new ProbeTaskServiceImpl(repository, fixedId,
+                executor, new TokenBucketRateLimiter(100, 1000), fake, properties);
+
+        assertThatThrownBy(() -> service.submitBatch(new BatchProbeRequest(List.of(
+                new ProbeTargetRequest("127.0.0.1", 9001, 3000)))))
+                .isInstanceOf(IllegalStateException.class);
+
+        var status = service.getTaskStatus("task-failed-1");
+        assertThat(status.status()).isEqualTo(ProbeTaskStatus.FAILED);
+        assertThat(status.finishedAt()).isNotNull();
+    }
+
     private com.syscloud.probe.dto.TaskStatusResponse pollUntilCompleted(
             ProbeTaskServiceImpl service, String taskId) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5000;
         var status = service.getTaskStatus(taskId);
-        while (status.status() != BatchStatus.COMPLETED && System.currentTimeMillis() < deadline) {
+        while (status.status() != ProbeTaskStatus.COMPLETED && System.currentTimeMillis() < deadline) {
             Thread.sleep(20);
             status = service.getTaskStatus(taskId);
         }
-        assertThat(status.status()).as("任务应在超时前进入 COMPLETED").isEqualTo(BatchStatus.COMPLETED);
+        assertThat(status.status()).as("任务应在超时前进入 COMPLETED").isEqualTo(ProbeTaskStatus.COMPLETED);
         return status;
     }
 }

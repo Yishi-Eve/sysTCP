@@ -7,7 +7,7 @@
 - 单目标 / 批量探测任务提交（异步：受理即返回 `taskId`，不等待探测完成）
 - 任务状态与逐目标结果查询（含状态、耗时、错误摘要）
 - TCP 建连探测结果分类：`SUCCESS` / `TIMEOUT` / `REFUSED` / `ERROR` / `REJECTED`
-- 有界线程池并发控制：队列满时子任务显式标记 `REJECTED`，批次不会卡死
+- 有界线程池并发控制：队列满时探测项显式标记 `REJECTED`（REJECTED 同样属于终态），任务不会卡死
 - 内存令牌桶入口限流：超限返回 HTTP 429
 - 参数校验（HTTP 400）与统一异常处理
 
@@ -125,16 +125,23 @@ curl -i http://localhost:8080/api/probes/tasks/{taskId}
 
 ## 任务状态说明
 
+任务模型：`ProbeTask` 表示一次提交形成的批次；`ProbeItem` 表示批次中一个具体目标的探测任务，一个 ProbeTask 包含一个或多个 ProbeItem。
+
 | 对象 | 状态 | 含义 |
 |---|---|---|
-| 批次 | `PENDING` | 任务已创建，尚未开始执行 |
-| 批次 | `RUNNING` | 至少一个子任务已开始，仍有子任务未到终态 |
-| 批次 | `COMPLETED` | 所有子任务均已进入终态（不代表全部探测成功） |
-| 子任务 | `SUCCESS` | TCP 建连成功 |
-| 子任务 | `TIMEOUT` | 超过 `timeoutMs` 未完成建连 |
-| 子任务 | `REFUSED` | 目标端口拒绝连接 |
-| 子任务 | `ERROR` | 域名解析失败或其他 I/O 异常 |
-| 子任务 | `REJECTED` | 线程池与队列已满，子任务被拒绝 |
+| ProbeTask | `PENDING` | 任务已经创建，尚未开始执行 |
+| ProbeTask | `RUNNING` | 至少一个探测项正在执行，或者仍有探测项等待执行 |
+| ProbeTask | `COMPLETED` | 所有探测项均已进入终态（不代表全部探测成功） |
+| ProbeTask | `FAILED` | 任务级异常（如任务创建、存储或汇总过程中出现无法恢复的服务端异常），无法正常完成 |
+| ProbeItem | `PENDING` | 等待线程池执行 |
+| ProbeItem | `RUNNING` | 正在进行 TCP 连接 |
+| ProbeItem | `SUCCESS` | TCP 连接成功 |
+| ProbeItem | `TIMEOUT` | 超过 `timeoutMs` 未完成建连 |
+| ProbeItem | `REFUSED` | 目标端口拒绝连接 |
+| ProbeItem | `ERROR` | 域名解析失败或其他 I/O 异常 |
+| ProbeItem | `REJECTED` | 线程池与队列已满，探测项被拒绝 |
+
+> 说明：`REJECTED` 属于 ProbeItem 的终态——即使部分探测项被线程池拒绝，只要其余探测项均已结束，整个 ProbeTask 仍会进入 `COMPLETED`；ProbeTask 进入 `RUNNING` 后，只要尚有未结束的 ProbeItem 就保持 `RUNNING`。
 
 ## 本地验证步骤
 
@@ -169,14 +176,14 @@ Linux/macOS 可用 `nc -lk 9001`。随后向 `/api/probes` 提交 `127.0.0.1:900
 
 ### 6. 验证线程池拒绝（REJECTED）
 
-将 `application.yml` 中线程池参数调小（如 `core-pool-size: 1`、`queue-capacity: 1`）后重启，提交一个 5 目标批次，应观察到部分子任务为 `REJECTED`，批次最终仍为 `COMPLETED`。
+将 `application.yml` 中线程池参数调小（如 `core-pool-size: 1`、`queue-capacity: 1`）后重启，提交一个 5 目标批次，应观察到部分探测项为 `REJECTED`，批次最终仍为 `COMPLETED`。
 
 ## 关键设计取舍
 
 - **异步执行**：提交接口只做受理与校验，探测由后台线程池执行；提交响应为受理时刻快照（`PENDING`）。
-- **有界队列 + 明确拒绝**：不使用无界队列，避免任务无限堆积；`AbortPolicy` 抛出的拒绝由业务层统一捕获并标记 `REJECTED`，保证批次状态可终结。
+- **有界队列 + 明确拒绝**：不使用无界队列，避免任务无限堆积；`AbortPolicy` 抛出的拒绝由业务层统一捕获并标记 `REJECTED`，保证任务状态可终结。
 - **令牌桶与线程池是两个控制点**：令牌桶限制请求进入速率（应对突发流量），线程池限制后台执行与排队规模（应对资源耗尽）。
-- **终态只计一次**：子任务状态仅允许从 `PENDING` 转换到终态一次，保证 `completedCount` 等统计不重复累加。
+- **终态只计一次**：探测项状态仅允许从 `PENDING` / `RUNNING` 转换到终态一次，保证 `completedCount` 等统计不重复累加。
 - **探测失败 ≠ HTTP 5xx**：单个目标的连通性失败是业务结果，通过结构化字段返回。
 
 ## 已知限制

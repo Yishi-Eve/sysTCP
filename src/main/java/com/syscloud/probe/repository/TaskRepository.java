@@ -1,6 +1,6 @@
 package com.syscloud.probe.repository;
 
-import com.syscloud.probe.domain.BatchTask;
+import com.syscloud.probe.domain.ProbeTask;
 import org.springframework.stereotype.Repository;
 
 import java.util.Map;
@@ -14,14 +14,14 @@ import java.util.concurrent.ConcurrentHashMap;
 @Repository
 public class TaskRepository {
 
-    private final Map<String, BatchTask> tasks = new ConcurrentHashMap<>();
+    private final Map<String, ProbeTask> tasks = new ConcurrentHashMap<>();
 
-    public BatchTask save(BatchTask task) {
+    public ProbeTask save(ProbeTask task) {
         tasks.put(task.getTaskId(), task);
         return task;
     }
 
-    public Optional<BatchTask> findById(String taskId) {
+    public Optional<ProbeTask> findById(String taskId) {
         return Optional.ofNullable(tasks.get(taskId));
     }
 }

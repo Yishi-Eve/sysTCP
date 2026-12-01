@@ -1,11 +1,12 @@
 package com.syscloud.probe.service.impl;
 
 import com.syscloud.probe.config.ProbeProperties;
-import com.syscloud.probe.domain.BatchTask;
+import com.syscloud.probe.domain.ProbeItem;
+import com.syscloud.probe.domain.ProbeItemStatus;
 import com.syscloud.probe.domain.ProbeResult;
 import com.syscloud.probe.domain.ProbeTarget;
-import com.syscloud.probe.domain.SubTask;
-import com.syscloud.probe.domain.SubTaskStatus;
+import com.syscloud.probe.domain.ProbeTask;
+import com.syscloud.probe.domain.ProbeTaskStatus;
 import com.syscloud.probe.dto.BatchProbeRequest;
 import com.syscloud.probe.dto.ProbeTargetRequest;
 import com.syscloud.probe.dto.SingleProbeRequest;
@@ -30,7 +31,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 
 /**
  * 任务编排实现：限流 -> 校验 -> 创建任务 -> 提交线程池 -> 结果聚合。
- * <p>职责边界：本类不直接执行 Socket 连接；探测由 TcpProbeClient 完成，
+ * <p>任务模型：ProbeTask 表示一次提交形成的批次；ProbeItem 表示批次中一个具体目标的探测任务。
+ * 职责边界：本类不直接执行 Socket 连接；探测由 TcpProbeClient 完成，
  * 调度与排队规模由有界线程池约束。</p>
  */
 @Service
@@ -64,9 +66,9 @@ public class ProbeTaskServiceImpl implements ProbeTaskService {
         requireToken();
         validateTarget(request.target());
 
-        BatchTask batchTask = new BatchTask(idGenerator.nextTaskId(),
-                List.of(new SubTask(toDomain(request.target()))));
-        return persistSubmitAndRespond(batchTask);
+        ProbeTask probeTask = new ProbeTask(idGenerator.nextTaskId(),
+                List.of(new ProbeItem(toDomain(request.target()))));
+        return persistSubmitAndRespond(probeTask);
     }
 
     @Override
@@ -78,27 +80,34 @@ public class ProbeTaskServiceImpl implements ProbeTaskService {
         }
         request.targets().forEach(this::validateTarget);
 
-        List<SubTask> subTasks = request.targets().stream()
+        List<ProbeItem> probeItems = request.targets().stream()
                 .map(this::toDomain)
-                .map(SubTask::new)
+                .map(ProbeItem::new)
                 .toList();
-        BatchTask batchTask = new BatchTask(idGenerator.nextTaskId(), subTasks);
-        return persistSubmitAndRespond(batchTask);
+        ProbeTask probeTask = new ProbeTask(idGenerator.nextTaskId(), probeItems);
+        return persistSubmitAndRespond(probeTask);
     }
 
     @Override
     public TaskStatusResponse getTaskStatus(String taskId) {
-        BatchTask task = taskRepository.findById(taskId)
+        ProbeTask task = taskRepository.findById(taskId)
                 .orElseThrow(() -> new TaskNotFoundException(taskId));
         return toStatusResponse(task);
     }
 
-    private SubmitResponse persistSubmitAndRespond(BatchTask batchTask) {
-        taskRepository.save(batchTask);
-        SubmitResponse response = new SubmitResponse(batchTask.getTaskId(),
-                batchTask.getStatus(), batchTask.getTotalCount()); // 受理时刻快照，恒为 PENDING
-        submitSubTasks(batchTask);
-        log.info("任务已受理: taskId={}, totalCount={}", batchTask.getTaskId(), batchTask.getTotalCount());
+    private SubmitResponse persistSubmitAndRespond(ProbeTask probeTask) {
+        taskRepository.save(probeTask);
+        SubmitResponse response = new SubmitResponse(probeTask.getTaskId(),
+                probeTask.getStatus(), probeTask.getTotalCount()); // 受理时刻快照，恒为 PENDING
+        try {
+            submitItems(probeTask);
+        } catch (RuntimeException ex) {
+            // 任务级异常：无法正常完成，任务置为 FAILED（终态）后再向上抛出，由统一异常处理映射 500
+            probeTask.markFailed();
+            log.error("任务编排异常，任务置为 FAILED: taskId={}", probeTask.getTaskId(), ex);
+            throw ex;
+        }
+        log.info("任务已受理: taskId={}, totalCount={}", probeTask.getTaskId(), probeTask.getTotalCount());
         return response;
     }
 
@@ -116,50 +125,56 @@ public class ProbeTaskServiceImpl implements ProbeTaskService {
         }
     }
 
-    private void submitSubTasks(BatchTask batchTask) {
-        for (SubTask subTask : batchTask.getSubTasks()) {
+    private void submitItems(ProbeTask probeTask) {
+        for (ProbeItem probeItem : probeTask.getProbeItems()) {
             try {
-                probeExecutor.execute(() -> runProbe(batchTask, subTask));
+                probeExecutor.execute(() -> runProbe(probeTask, probeItem));
             } catch (RejectedExecutionException ex) {
-                // 队列与线程均满：子任务显式标记 REJECTED，保证批次不会永久停留在 RUNNING
-                markRejected(batchTask, subTask);
+                // 队列与线程均满：探测项显式标记 REJECTED（REJECTED 同样属于 ProbeItem 的终态），
+                // 保证 ProbeTask 不会因漏记探测项而永久停留在 RUNNING
+                markRejected(probeTask, probeItem);
             }
         }
     }
 
-    private void runProbe(BatchTask batchTask, SubTask subTask) {
-        batchTask.markRunning();
-        ProbeTarget target = subTask.getTarget();
+    private void runProbe(ProbeTask probeTask, ProbeItem probeItem) {
+        probeTask.markRunning();
+        probeItem.markRunning(); // ProbeItem 状态：正在进行 TCP 连接
+        ProbeTarget target = probeItem.getTarget();
         ProbeResult result = tcpProbeClient.probe(target);
-        if (subTask.complete(result.status(), result)) {
-            batchTask.recordCompletion(result.status());
+        if (probeItem.complete(result.status(), result)) {
+            probeTask.recordCompletion(result.status());
         }
         log.info("探测完成: taskId={}, host={}, port={}, status={}, latencyMs={}",
-                batchTask.getTaskId(), target.host(), target.port(), result.status(), result.latencyMs());
+                probeTask.getTaskId(), target.host(), target.port(), result.status(), result.latencyMs());
     }
 
-    private void markRejected(BatchTask batchTask, SubTask subTask) {
-        ProbeResult result = new ProbeResult(SubTaskStatus.REJECTED, 0L,
-                "线程池与队列已满，子任务被拒绝", Instant.now());
-        if (subTask.complete(SubTaskStatus.REJECTED, result)) {
-            batchTask.recordCompletion(SubTaskStatus.REJECTED);
+    private void markRejected(ProbeTask probeTask, ProbeItem probeItem) {
+        ProbeResult result = new ProbeResult(ProbeItemStatus.REJECTED, 0L,
+                "线程池与队列已满，探测项被拒绝", Instant.now());
+        if (probeItem.complete(ProbeItemStatus.REJECTED, result)) {
+            probeTask.recordCompletion(ProbeItemStatus.REJECTED);
         }
-        log.warn("子任务被线程池拒绝: taskId={}, host={}, port={}",
-                batchTask.getTaskId(), subTask.getTarget().host(), subTask.getTarget().port());
+        log.warn("探测项被线程池拒绝: taskId={}, host={}, port={}",
+                probeTask.getTaskId(), probeItem.getTarget().host(), probeItem.getTarget().port());
     }
 
     private ProbeTarget toDomain(ProbeTargetRequest request) {
         return new ProbeTarget(request.host(), request.port(), request.timeoutMs());
     }
 
-    private TaskStatusResponse toStatusResponse(BatchTask task) {
-        List<TaskStatusResponse.TargetResultView> results = task.getSubTasks().stream()
-                .map(sub -> {
-                    ProbeResult result = sub.getResult();
-                    return new TaskStatusResponse.TargetResultView(
-                            sub.getTarget().host(),
-                            sub.getTarget().port(),
-                            sub.getStatus(),
+    private TaskStatusResponse toStatusResponse(ProbeTask task) {
+        // 先读取任务状态（volatile 读）再构建逐项视图：
+        // 若任务已 COMPLETED，探测项必然已进入终态，此处读取可保证看到终态值，
+        // 避免"任务 COMPLETED 但逐项状态仍为 RUNNING/PENDING"的撕裂快照。
+        ProbeTaskStatus status = task.getStatus();
+        List<TaskStatusResponse.ItemResultView> results = task.getProbeItems().stream()
+                .map(item -> {
+                    ProbeResult result = item.getResult();
+                    return new TaskStatusResponse.ItemResultView(
+                            item.getTarget().host(),
+                            item.getTarget().port(),
+                            item.getStatus(),
                             result == null ? null : result.latencyMs(),
                             result == null ? null : result.errorMessage()
                     );
@@ -167,7 +182,7 @@ public class ProbeTaskServiceImpl implements ProbeTaskService {
                 .toList();
         return new TaskStatusResponse(
                 task.getTaskId(),
-                task.getStatus(),
+                status,
                 task.getTotalCount(),
                 task.getCompletedCount(),
                 task.getSuccessCount(),

@@ -2,7 +2,7 @@ package com.syscloud.probe.probe.impl;
 
 import com.syscloud.probe.domain.ProbeResult;
 import com.syscloud.probe.domain.ProbeTarget;
-import com.syscloud.probe.domain.SubTaskStatus;
+import com.syscloud.probe.domain.ProbeItemStatus;
 import com.syscloud.probe.probe.TcpProbeClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,21 +31,21 @@ public class TcpProbeClientImpl implements TcpProbeClient {
         long start = System.nanoTime();
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(target.host(), target.port()), (int) target.timeoutMs());
-            return new ProbeResult(SubTaskStatus.SUCCESS, elapsedMs(start), null, Instant.now());
+            return new ProbeResult(ProbeItemStatus.SUCCESS, elapsedMs(start), null, Instant.now());
         } catch (SocketTimeoutException e) {
-            return classify(target, SubTaskStatus.TIMEOUT, start,
+            return classify(target, ProbeItemStatus.TIMEOUT, start,
                     "连接超时：" + target.timeoutMs() + "ms 内未完成建连");
         } catch (ConnectException e) {
-            return classify(target, SubTaskStatus.REFUSED, start, "连接被拒绝：" + e.getMessage());
+            return classify(target, ProbeItemStatus.REFUSED, start, "连接被拒绝：" + e.getMessage());
         } catch (UnknownHostException e) {
-            return classify(target, SubTaskStatus.ERROR, start, "域名解析失败：" + target.host());
+            return classify(target, ProbeItemStatus.ERROR, start, "域名解析失败：" + target.host());
         } catch (IOException | IllegalArgumentException e) {
-            return classify(target, SubTaskStatus.ERROR, start,
+            return classify(target, ProbeItemStatus.ERROR, start,
                     e.getClass().getSimpleName() + "：" + e.getMessage());
         }
     }
 
-    private ProbeResult classify(ProbeTarget target, SubTaskStatus status, long startNanos, String message) {
+    private ProbeResult classify(ProbeTarget target, ProbeItemStatus status, long startNanos, String message) {
         log.info("TCP探测完成: host={}, port={}, status={}, latencyMs={}, detail={}",
                 target.host(), target.port(), status, elapsedMs(startNanos), message);
         return new ProbeResult(status, elapsedMs(startNanos), message, Instant.now());

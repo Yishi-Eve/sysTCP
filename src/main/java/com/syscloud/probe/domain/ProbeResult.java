@@ -10,5 +10,5 @@ import java.time.Instant;
  * @param errorMessage 失败原因摘要，成功时为 null
  * @param checkedAt    探测完成时间
  */
-public record ProbeResult(SubTaskStatus status, long latencyMs, String errorMessage, Instant checkedAt) {
+public record ProbeResult(ProbeItemStatus status, long latencyMs, String errorMessage, Instant checkedAt) {
 }

@@ -2,7 +2,7 @@ package com.syscloud.probe.probe.impl;
 
 import com.syscloud.probe.domain.ProbeResult;
 import com.syscloud.probe.domain.ProbeTarget;
-import com.syscloud.probe.domain.SubTaskStatus;
+import com.syscloud.probe.domain.ProbeItemStatus;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -24,7 +24,7 @@ class TcpProbeClientImplTest {
             ProbeResult result = client.probe(
                     new ProbeTarget("127.0.0.1", serverSocket.getLocalPort(), 3000));
 
-            assertThat(result.status()).isEqualTo(SubTaskStatus.SUCCESS);
+            assertThat(result.status()).isEqualTo(ProbeItemStatus.SUCCESS);
             assertThat(result.latencyMs()).isGreaterThanOrEqualTo(0);
             assertThat(result.errorMessage()).isNull();
         }
@@ -38,7 +38,7 @@ class TcpProbeClientImplTest {
         }
         ProbeResult result = client.probe(new ProbeTarget("127.0.0.1", freePort, 3000));
 
-        assertThat(result.status()).isEqualTo(SubTaskStatus.REFUSED);
+        assertThat(result.status()).isEqualTo(ProbeItemStatus.REFUSED);
         assertThat(result.errorMessage()).isNotNull();
     }
 
@@ -47,7 +47,7 @@ class TcpProbeClientImplTest {
         // .invalid 是 RFC 2606 保留的永不可解析顶级域，保证域名解析失败
         ProbeResult result = client.probe(new ProbeTarget("no-such-host.invalid", 80, 1000));
 
-        assertThat(result.status()).isEqualTo(SubTaskStatus.ERROR);
+        assertThat(result.status()).isEqualTo(ProbeItemStatus.ERROR);
         assertThat(result.errorMessage()).contains("域名解析失败");
     }
 }
